@@ -27,8 +27,19 @@ extern "C" {
         InvalidHandle = -1,
         InvalidParameter = -2,
         FrameNotFound = -3,
-        NoMoreFrames = -4,
-        UnknownError = -5
+        SourceClosed = -4,
+        FramesFileNotFound = -5,
+        InvalidFolderPath = -6,
+        FrameFileNotFound = -7,
+        InvalidGuidFormat = -8,
+        UnknownError = -99
+    };
+
+    enum class ScreenId : int32_t {
+        Unknown = 0,
+        Splash = 1,
+        Loading = 2,
+        CharacterSelect = 3
     };
 
     FRAMESOURCE_API ResultCode FRAMESOURCE_CALL CreateScreenshotFrameSource(
@@ -46,11 +57,21 @@ extern "C" {
         intptr_t sourceHandle,
         const Guid* frameId);
 
-    FRAMESOURCE_API ResultCode FRAMESOURCE_CALL GetFrameData(
+    FRAMESOURCE_API ResultCode FRAMESOURCE_CALL TrainScreenClassifier(
+        const char* referenceFolder);
+
+    FRAMESOURCE_API ResultCode FRAMESOURCE_CALL ClassifyScreen(
         intptr_t sourceHandle,
         const Guid* frameId,
-        uint8_t** outData,
-        int32_t* outWidth,
-        int32_t* outHeight,
-        int32_t* outChannels);
+        ScreenId* outScreenId,
+        float* outConfidence);
+
+    FRAMESOURCE_API void FRAMESOURCE_CALL ClearScreenClassifierTraining();
+}
+
+// Internal C++ API for classifier - not exposed via P/Invoke
+namespace FrameSourceInternal {
+    ResultCode GetFrameData(intptr_t sourceHandle, const Guid* frameId,
+                           uint8_t** outData, int32_t* outWidth, 
+                           int32_t* outHeight, int32_t* outChannels);
 }

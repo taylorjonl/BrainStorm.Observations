@@ -1,4 +1,5 @@
 ﻿using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -6,11 +7,11 @@ namespace BrainStorm.Observations
 {
     public record Observation(Guid Id, TimeSpan Timestamp);
 
-    public record ScreenObservation(Guid Id, TimeSpan Timestamp) : Observation(Id, Timestamp);
+    public record ScreenObservation(Guid Id, TimeSpan Timestamp, ScreenId screen, float Confidence) : Observation(Id, Timestamp);
 
     public record UserInterfaceObservation(Guid Id, TimeSpan Timestamp) : Observation(Id, Timestamp);
 
-    public record ObservationResult(Guid Id, TimeSpan Timestamp, IEnumerable<Observation> Observations);
+    public record ObservationResult(TimeSpan Timestamp, IEnumerable<Observation> Observations);
 
     [Flags]
     public enum ObservationKind
@@ -27,6 +28,7 @@ namespace BrainStorm.Observations
 
     public class ObservationSource : IObservationSource
     {
+        private readonly Stopwatch stopwatch = Stopwatch.StartNew();
         private readonly IObservationPipeline[] pipelines;
         private readonly IFrameSource frameSource;
 
@@ -40,12 +42,16 @@ namespace BrainStorm.Observations
         {
             using (var frame = await this.frameSource.GetNextFrameAsync(cancellationToken))
             {
+                if (frame == null)
+                {
+                    return new ObservationResult(stopwatch.Elapsed, []);
+                }
                 List<Observation> observations = new List<Observation>();
                 foreach (var pipeline in this.pipelines.Where(x => kinds.HasFlag(x.Kind)))
                 {
                     observations.Add(await pipeline.RunAsync(frame, cancellationToken));
                 }
-                return new ObservationResult(frame.Id, frame.Timestamp, observations);
+                return new ObservationResult(stopwatch.Elapsed, observations);
             }
         }
     }
@@ -76,13 +82,13 @@ namespace BrainStorm.Observations
         {
             return new Frame(this)
             {
-                Id = GetNextFrameNative(),
+                Id = GetNextNativeFrame(),
                 Timestamp = stopwatch.Elapsed
             };
         }
 
-        protected abstract Guid GetNextFrameNative();
-        protected abstract void DisposeFrameNative(Guid frameId);
+        protected abstract Guid GetNextNativeFrame();
+        protected abstract void DisposeNativeFrame(Guid frameId);
 
         private sealed class Frame : IFrame
         {
@@ -103,21 +109,140 @@ namespace BrainStorm.Observations
 
             public void Dispose()
             {
-                this.frameSource.DisposeFrameNative(this.Id);
+                this.frameSource.DisposeNativeFrame(this.Id);
             }
         }
     }
 
     public class DummyFrameSource : FrameSourceBase
     {
-        protected override Guid GetNextFrameNative() =>Guid.CreateVersion7();
-        protected override void DisposeFrameNative(Guid frameId) { }
+        protected override Guid GetNextNativeFrame() => Guid.CreateVersion7();
+        protected override void DisposeNativeFrame(Guid frameId) { }
     }
 
-    //public class FolderReplayFrameSource : IFrameSource
-    //{
-    //
-    //}
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeGuid
+    {
+        public uint Data1;
+        public ushort Data2;
+        public ushort Data3;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)]
+        public byte[] Data4;
+
+        public static NativeGuid FromGuid(Guid guid)
+        {
+            var bytes = guid.ToByteArray();
+            var nativeGuid = new NativeGuid
+            {
+                Data1 = BitConverter.ToUInt32(bytes, 0),
+                Data2 = BitConverter.ToUInt16(bytes, 4),
+                Data3 = BitConverter.ToUInt16(bytes, 6),
+                Data4 = new byte[8]
+            };
+            Array.Copy(bytes, 8, nativeGuid.Data4, 0, 8);
+            return nativeGuid;
+        }
+
+        public Guid ToGuid()
+        {
+            var bytes = new byte[16];
+            BitConverter.GetBytes(Data1).CopyTo(bytes, 0);
+            BitConverter.GetBytes(Data2).CopyTo(bytes, 4);
+            BitConverter.GetBytes(Data3).CopyTo(bytes, 6);
+            Data4.CopyTo(bytes, 8);
+            return new Guid(bytes);
+        }
+    }
+
+    internal enum ResultCode : int
+    {
+        Success = 0,
+        InvalidHandle = -1,
+        InvalidParameter = -2,
+        FrameNotFound = -3,
+        FramesSourceClosed = -4,
+        FramesFileNotFound = -5,
+        InvalidFolderPath = -6,
+        FrameFileNotFound = -7,
+        InvalidGuidFormat = -8,
+        UnknownError = -99
+    }
+
+    internal static class NativeMethods
+    {
+        private const string DllName = "BrainStorm.Observations.Library.dll";
+
+        [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
+        public static extern ResultCode CreateScreenshotFrameSource(
+            [MarshalAs(UnmanagedType.LPStr)] string folderPath,
+            out IntPtr outHandle);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
+        public static extern ResultCode DestroyFrameSource(IntPtr handle);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
+        public static extern ResultCode GetNextFrame(
+            IntPtr sourceHandle,
+            out NativeGuid outFrameId);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
+        public static extern ResultCode DisposeFrame(
+            IntPtr sourceHandle,
+            ref NativeGuid frameId);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
+        public static extern ResultCode TrainScreenClassifier(
+            [MarshalAs(UnmanagedType.LPStr)] string referenceFolder);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
+        public static extern ResultCode ClassifyScreen(
+            IntPtr sourceHandle,
+            ref NativeGuid frameId,
+            out ScreenId outScreenId,
+            out float outConfidence);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
+        public static extern void ClearScreenClassifierTraining();
+    }
+
+    public class ScreenshotFrameSource : FrameSourceBase
+    {
+        internal readonly IntPtr nativeHandle;
+
+        public ScreenshotFrameSource(string folderPath)
+        {
+            var result = NativeMethods.CreateScreenshotFrameSource(folderPath, out nativeHandle);
+            if (result != ResultCode.Success)
+            {
+                var message = result switch
+                {
+                    ResultCode.InvalidFolderPath => $"Folder path does not exist or is not a directory: {folderPath}",
+                    ResultCode.FramesFileNotFound => $"frames.txt file not found in folder: {folderPath}",
+                    ResultCode.FrameFileNotFound => "One or more JPG files listed in frames.txt are missing",
+                    ResultCode.InvalidGuidFormat => "frames.txt contains invalid GUID format",
+                    ResultCode.InvalidParameter => "Invalid parameter provided",
+                    _ => $"Failed to create screenshot frame source: {result}"
+                };
+                throw new InvalidOperationException(message);
+            }
+        }
+
+        protected override Guid GetNextNativeFrame()
+        {
+            var result = NativeMethods.GetNextFrame(nativeHandle, out var nativeGuid);
+            if (result != ResultCode.Success)
+            {
+                throw new InvalidOperationException($"Failed to get next frame: {result}");
+            }
+            return nativeGuid.ToGuid();
+        }
+
+        protected override void DisposeNativeFrame(Guid frameId)
+        {
+            var nativeGuid = NativeGuid.FromGuid(frameId);
+            NativeMethods.DisposeFrame(nativeHandle, ref nativeGuid);
+        }
+    }
 
     public enum ModelId
     {
@@ -134,21 +259,94 @@ namespace BrainStorm.Observations
     public enum ScreenId
     {
         Unknown,
-        Login,
-        MainMenu,
-        Stash,
-        Inventory,
-        Map,
-        InGame,
+        Splash,
+        Loading,
+        CharacterSelect,
     }
 
     public sealed record ScreenClassifierResult(ScreenId Screen, float Confidence);
 
-    public class ScreenClassifier : IModelRunner<ScreenClassifierResult>
+    public interface IScreenClassifier
     {
-        public ValueTask<ScreenClassifierResult> RunAsync(IFrame frame, CancellationToken cancellationToken = default)
+        ValueTask<ScreenClassifierResult> RunAsync(IFrame frame, CancellationToken cancellationToken = default);
+    }
+
+
+    public class ScreenClassifier : IScreenClassifier
+    {
+        private readonly IntPtr frameSourceHandle;
+
+        public ScreenClassifier(IFrameSource frameSource)
         {
-            throw new NotImplementedException();
+            ArgumentNullException.ThrowIfNull(frameSource);
+
+            var screenshotFrameSource = frameSource as ScreenshotFrameSource;
+            if (screenshotFrameSource == null)
+            {
+                throw new ArgumentException("Frame source must be of type ScreenshotFrameSource", nameof(frameSource));
+            }
+            this.frameSourceHandle = screenshotFrameSource.nativeHandle;
+        }
+
+        public static void Train(string referenceFolder)
+        {
+            var result = NativeMethods.TrainScreenClassifier(referenceFolder);
+
+            if (result != ResultCode.Success)
+            {
+                var message = result switch
+                {
+                    ResultCode.InvalidFolderPath => $"Reference folder does not exist or is not a directory: {referenceFolder}",
+                    ResultCode.FrameFileNotFound => "No valid reference images found (splash.jpg, login.jpg)",
+                    ResultCode.InvalidParameter => "Invalid parameter provided",
+                    _ => $"Failed to train screen classifier: {result}"
+                };
+                throw new InvalidOperationException(message);
+            }
+        }
+
+        public static void ClearTraining()
+        {
+            NativeMethods.ClearScreenClassifierTraining();
+        }
+
+        public async ValueTask<ScreenClassifierResult> RunAsync(IFrame frame, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(frame);
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            return await Task.Run(() =>
+            {
+                var nativeGuid = NativeGuid.FromGuid(frame.Id);
+                var result = NativeMethods.ClassifyScreen(
+                    frameSourceHandle,
+                    ref nativeGuid,
+                    out var screenId,
+                    out var confidence);
+
+                if (result != ResultCode.Success)
+                {
+                    throw new InvalidOperationException($"Failed to classify screen: {result}");
+                }
+
+                return new ScreenClassifierResult(screenId, confidence);
+            }, cancellationToken);
+        }
+    }
+
+    public class ScreenObservationPipeline : IObservationPipeline
+    {
+        private readonly IScreenClassifier screenClassifier;
+        public ScreenObservationPipeline(IScreenClassifier screenClassifier)
+        {
+            this.screenClassifier = screenClassifier;
+        }
+        public ObservationKind Kind => ObservationKind.Screen;
+        public async ValueTask<Observation> RunAsync(IFrame frame, CancellationToken cancellationToken = default)
+        {
+            var result = await this.screenClassifier.RunAsync(frame, cancellationToken);
+            return new ScreenObservation(frame.Id, frame.Timestamp, result.Screen, result.Confidence);
         }
     }
 
@@ -177,17 +375,26 @@ namespace BrainStorm.Observations
     public class ApplicationHostedService : BackgroundService
     {
         private readonly IObservationSource observationSource;
+        private readonly IScreenClassifier screenClassifier;
 
-        public ApplicationHostedService(IObservationSource observationSource)
+        public ApplicationHostedService(IObservationSource observationSource, IScreenClassifier screenClassifier)
         {
             this.observationSource = observationSource;
+            this.screenClassifier = screenClassifier;
         }
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             Console.WriteLine("Application started with dependency injection!");
 
+            ScreenClassifier.Train(@"C:\Temp\Screens");
+
             var observations = await this.observationSource.ObserveAsync(ObservationKind.Screen, stoppingToken);
+            while (observations != null)
+            {
+                observations = await this.observationSource.ObserveAsync(ObservationKind.Screen, stoppingToken);
+                //await Task.Delay(1000, stoppingToken);
+            }
 
             await Task.CompletedTask;
         }
@@ -200,9 +407,10 @@ namespace BrainStorm.Observations
             var host = Host.CreateDefaultBuilder(args)
                 .ConfigureServices((context, services) =>
                 {
-                    services.AddSingleton<IFrameSource, DummyFrameSource>();
+                    services.AddSingleton<IFrameSource>(new ScreenshotFrameSource(@"C:\Temp\Screenshots"));
+                    services.AddSingleton<IObservationPipeline, ScreenObservationPipeline>();
                     services.AddSingleton<IObservationSource, ObservationSource>();
-                    services.AddSingleton<IModelRunner<ScreenClassifierResult>, ScreenClassifier>();
+                    services.AddSingleton<IScreenClassifier, ScreenClassifier>();
                     services.AddSingleton<IModelRunner<UserInterfaceElementDetectorResult>, UserInterfaceElementDetector>();
                     services.AddHostedService<ApplicationHostedService>();
                 })

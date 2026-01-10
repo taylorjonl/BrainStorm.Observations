@@ -1,73 +1,140 @@
 #include "FrameSource.h"
-#include <random>
-#include <chrono>
 #include <filesystem>
 #include <algorithm>
 #include <fstream>
+#include <cctype>
+
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
 
 namespace fs = std::filesystem;
 
 ScreenshotFrameSource::ScreenshotFrameSource(const std::string& folderPath)
     : folderPath_(folderPath), currentIndex_(0) {
-    ScanFolder();
-}
-
-void ScreenshotFrameSource::ScanFolder() {
-    imageFiles_.clear();
     
+    // Validate folder exists
     if (!fs::exists(folderPath_) || !fs::is_directory(folderPath_)) {
-        return;
+        throw FrameSourceException(ResultCode::InvalidFolderPath, 
+            "Folder path does not exist or is not a directory: " + folderPath_);
     }
 
-    for (const auto& entry : fs::directory_iterator(folderPath_)) {
-        if (!entry.is_regular_file()) continue;
+    // Check for frames.txt file - it is required
+    fs::path framesFile = fs::path(folderPath_) / "frames.txt";
+    if (!fs::exists(framesFile)) {
+        throw FrameSourceException(ResultCode::FramesFileNotFound,
+            "frames.txt file not found in folder: " + folderPath_);
+    }
+
+    LoadFromFramesFile(framesFile.string());
+    
+    if (frameSequence_.empty()) {
+        throw FrameSourceException(ResultCode::FramesFileNotFound,
+            "No valid frames found in frames.txt");
+    }
+}
+
+void ScreenshotFrameSource::LoadFromFramesFile(const std::string& framesFilePath) {
+    std::ifstream framesFile(framesFilePath);
+    if (!framesFile) {
+        throw FrameSourceException(ResultCode::FramesFileNotFound,
+            "Failed to open frames.txt file: " + framesFilePath);
+    }
+
+    std::string line;
+    int lineNumber = 0;
+    
+    while (std::getline(framesFile, line)) {
+        lineNumber++;
         
-        auto ext = entry.path().extension().string();
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+        // Trim whitespace
+        line.erase(0, line.find_first_not_of(" \t\r\n"));
+        line.erase(line.find_last_not_of(" \t\r\n") + 1);
         
-        if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp") {
-            imageFiles_.push_back(entry.path().string());
+        // Skip empty lines and comments
+        if (line.empty() || line[0] == '#') {
+            continue;
         }
+
+        // Parse GUID from line
+        Guid guid;
+        if (!ParseGuidFromString(line, guid)) {
+            throw FrameSourceException(ResultCode::InvalidGuidFormat,
+                "Invalid GUID format on line " + std::to_string(lineNumber) + ": " + line);
+        }
+
+        // Verify corresponding JPG file exists
+        std::string jpgFileName = line + ".jpg";
+        fs::path jpgPath = fs::path(folderPath_) / jpgFileName;
+        
+        if (!fs::exists(jpgPath)) {
+            throw FrameSourceException(ResultCode::FrameFileNotFound,
+                "JPG file not found for GUID on line " + std::to_string(lineNumber) + ": " + jpgFileName);
+        }
+        
+        // Store both GUID and file path
+        frameSequence_.push_back({guid, jpgPath.string()});
     }
-    
-    std::sort(imageFiles_.begin(), imageFiles_.end());
 }
 
-Guid ScreenshotFrameSource::GenerateGuid() {
-    static std::mt19937_64 rng(std::chrono::steady_clock::now().time_since_epoch().count());
-    std::uniform_int_distribution<uint64_t> dist;
+bool ScreenshotFrameSource::ParseGuidFromString(const std::string& guidStr, Guid& guid) {
+    // Expected format: XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX
+    // or without dashes: XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
     
-    Guid guid;
-    uint64_t part1 = dist(rng);
-    uint64_t part2 = dist(rng);
+    std::string cleaned = guidStr;
+    cleaned.erase(std::remove(cleaned.begin(), cleaned.end(), '-'), cleaned.end());
+    cleaned.erase(std::remove(cleaned.begin(), cleaned.end(), '{'), cleaned.end());
+    cleaned.erase(std::remove(cleaned.begin(), cleaned.end(), '}'), cleaned.end());
     
-    guid.data1 = static_cast<uint32_t>(part1 & 0xFFFFFFFF);
-    guid.data2 = static_cast<uint16_t>((part1 >> 32) & 0xFFFF);
-    guid.data3 = static_cast<uint16_t>((part1 >> 48) & 0xFFFF);
-    
-    for (int i = 0; i < 8; ++i) {
-        guid.data4[i] = static_cast<uint8_t>((part2 >> (i * 8)) & 0xFF);
-    }
-    
-    return guid;
-}
-
-bool ScreenshotFrameSource::LoadImage(const std::string& filePath, FrameData& frameData) {
-    std::ifstream file(filePath, std::ios::binary);
-    if (!file) {
+    if (cleaned.length() != 32) {
         return false;
     }
     
-    file.seekg(0, std::ios::end);
-    size_t size = file.tellg();
-    file.seekg(0, std::ios::beg);
+    // Check all characters are hex digits
+    for (char c : cleaned) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) {
+            return false;
+        }
+    }
     
-    frameData.data.resize(size);
-    file.read(reinterpret_cast<char*>(frameData.data.data()), size);
+    try {
+        guid.data1 = std::stoul(cleaned.substr(0, 8), nullptr, 16);
+        guid.data2 = static_cast<uint16_t>(std::stoul(cleaned.substr(8, 4), nullptr, 16));
+        guid.data3 = static_cast<uint16_t>(std::stoul(cleaned.substr(12, 4), nullptr, 16));
+        
+        for (int i = 0; i < 8; ++i) {
+            guid.data4[i] = static_cast<uint8_t>(std::stoul(cleaned.substr(16 + i * 2, 2), nullptr, 16));
+        }
+        
+        return true;
+    }
+    catch (...) {
+        return false;
+    }
+}
+
+bool ScreenshotFrameSource::LoadImage(const std::string& filePath, FrameData& frameData) {
+    int width, height, channels;
     
-    frameData.width = 1920;
-    frameData.height = 1080;
-    frameData.channels = 3;
+    // Decode JPG to raw RGB pixels
+    // stbi_load returns RGB format (3 channels) by default
+    unsigned char* pixels = stbi_load(filePath.c_str(), &width, &height, &channels, 3);
+    
+    if (!pixels) {
+        return false;
+    }
+    
+    // Calculate size and copy data
+    size_t dataSize = width * height * 3; // Force RGB (3 channels)
+    frameData.data.resize(dataSize);
+    std::memcpy(frameData.data.data(), pixels, dataSize);
+    
+    // Free stb_image allocated memory
+    stbi_image_free(pixels);
+    
+    // Store actual dimensions
+    frameData.width = width;
+    frameData.height = height;
+    frameData.channels = 3; // RGB
     
     return true;
 }
@@ -77,19 +144,19 @@ ResultCode ScreenshotFrameSource::GetNextFrame(Guid* outFrameId) {
         return ResultCode::InvalidParameter;
     }
     
-    if (imageFiles_.empty() || currentIndex_ >= imageFiles_.size()) {
-        return ResultCode::NoMoreFrames;
+    if (frameSequence_.empty() || currentIndex_ >= frameSequence_.size()) {
+        return ResultCode::SourceClosed;
     }
     
-    Guid frameId = GenerateGuid();
+    const FrameInfo& frameInfo = frameSequence_[currentIndex_];
     FrameData frameData;
     
-    if (!LoadImage(imageFiles_[currentIndex_], frameData)) {
+    if (!LoadImage(frameInfo.filePath, frameData)) {
         return ResultCode::UnknownError;
     }
     
-    frames_[frameId] = std::move(frameData);
-    *outFrameId = frameId;
+    frames_[frameInfo.guid] = std::move(frameData);
+    *outFrameId = frameInfo.guid;
     currentIndex_++;
     
     return ResultCode::Success;

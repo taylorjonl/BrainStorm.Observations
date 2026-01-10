@@ -1,5 +1,6 @@
 #include "FrameSourceAPI.h"
 #include "FrameSource.h"
+#include "ScreenClassifier.h"
 #include <unordered_map>
 #include <mutex>
 #include <memory>
@@ -34,6 +35,9 @@ extern "C" {
             *outHandle = handle;
             
             return ResultCode::Success;
+        }
+        catch (const FrameSourceException& ex) {
+            return ex.GetCode();
         }
         catch (...) {
             return ResultCode::UnknownError;
@@ -76,14 +80,31 @@ extern "C" {
         return source->DisposeFrame(frameId);
     }
 
-    FRAMESOURCE_API ResultCode FRAMESOURCE_CALL GetFrameData(
+    FRAMESOURCE_API ResultCode FRAMESOURCE_CALL TrainScreenClassifier(
+        const char* referenceFolder) {
+        
+        return ScreenClassifier::TrainFromFolder(referenceFolder);
+    }
+
+    FRAMESOURCE_API ResultCode FRAMESOURCE_CALL ClassifyScreen(
         intptr_t sourceHandle,
         const Guid* frameId,
-        uint8_t** outData,
-        int32_t* outWidth,
-        int32_t* outHeight,
-        int32_t* outChannels) {
+        ScreenId* outScreenId,
+        float* outConfidence) {
         
+        return ScreenClassifier::ClassifyFrame(sourceHandle, frameId, outScreenId, outConfidence);
+    }
+
+    FRAMESOURCE_API void FRAMESOURCE_CALL ClearScreenClassifierTraining() {
+        ScreenClassifier::ClearTraining();
+    }
+}
+
+// Internal C++ API for model runner - not exposed via P/Invoke
+namespace FrameSourceInternal {
+    ResultCode GetFrameData(intptr_t sourceHandle, const Guid* frameId,
+                           uint8_t** outData, int32_t* outWidth, 
+                           int32_t* outHeight, int32_t* outChannels) {
         IFrameSource* source = GetFrameSource(sourceHandle);
         if (!source) {
             return ResultCode::InvalidHandle;

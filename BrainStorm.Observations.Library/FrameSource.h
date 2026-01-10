@@ -6,6 +6,7 @@
 #include <vector>
 #include <string>
 #include <functional>
+#include <stdexcept>
 
 struct GuidHash {
     std::size_t operator()(const Guid& guid) const noexcept {
@@ -39,6 +40,22 @@ struct FrameData {
     int32_t channels;
 };
 
+struct FrameInfo {
+    Guid guid;
+    std::string filePath;
+};
+
+class FrameSourceException : public std::runtime_error {
+public:
+    explicit FrameSourceException(ResultCode code, const std::string& message)
+        : std::runtime_error(message), code_(code) {}
+    
+    ResultCode GetCode() const { return code_; }
+
+private:
+    ResultCode code_;
+};
+
 class IFrameSource {
 public:
     virtual ~IFrameSource() = default;
@@ -66,10 +83,10 @@ public:
 
 private:
     std::string folderPath_;
-    std::vector<std::string> imageFiles_;
+    std::vector<FrameInfo> frameSequence_;
     size_t currentIndex_;
 
-    void ScanFolder();
-    Guid GenerateGuid();
+    void LoadFromFramesFile(const std::string& framesFilePath);
+    bool ParseGuidFromString(const std::string& guidStr, Guid& guid);
     bool LoadImage(const std::string& filePath, FrameData& frameData);
 };

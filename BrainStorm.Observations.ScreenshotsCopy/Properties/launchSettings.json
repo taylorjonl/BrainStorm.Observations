@@ -1,0 +1,8 @@
+{
+  "profiles": {
+    "BrainStorm.Observations.ScreenshotsCopy": {
+      "commandName": "Project",
+      "commandLineArgs": "\"C:\\\\Users\\\\jltaylor\\\\Documents\\\\Diablo IV\\\\Screenshots\"\r\n\"C:\\\\Temp\\\\Screenshots\""
+    }
+  }
+}

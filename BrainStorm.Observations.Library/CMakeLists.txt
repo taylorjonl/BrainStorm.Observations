@@ -15,7 +15,9 @@ add_library (BrainStorm.Observations.Library SHARED
     "FrameSourceAPI.cpp" 
     "FrameSourceAPI.h"
     "FrameSource.cpp"
-    "FrameSource.h")
+    "FrameSource.h"
+    "ScreenClassifier.cpp"
+    "ScreenClassifier.h")
 
 target_compile_definitions(BrainStorm.Observations.Library PRIVATE FRAMESOURCE_EXPORTS)
 

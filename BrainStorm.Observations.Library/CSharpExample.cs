@@ -100,8 +100,27 @@ namespace BrainStorm.Observations
         InvalidHandle = -1,
         InvalidParameter = -2,
         FrameNotFound = -3,
-        NoMoreFrames = -4,
-        UnknownError = -5
+        SourceClosed = -4,
+        FramesFileNotFound = -5,
+        InvalidFolderPath = -6,
+        FrameFileNotFound = -7,
+        InvalidGuidFormat = -8,
+        UnknownError = -99
+    }
+
+    public enum ScreenId
+    {
+        Unknown = 0,
+        Splash = 1,
+        Loading = 2,
+        CharacterSelect = 3
+    }
+
+    public sealed record ScreenClassifierResult(ScreenId Screen, float Confidence);
+
+    public interface IScreenClassifier
+    {
+        ValueTask<ScreenClassifierResult> ClassifyAsync(IFrame frame, CancellationToken cancellationToken = default);
     }
 
     internal static class NativeMethods
@@ -127,18 +146,23 @@ namespace BrainStorm.Observations
             ref NativeGuid frameId);
 
         [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
-        public static extern ResultCode GetFrameData(
+        public static extern ResultCode TrainScreenClassifier(
+            [MarshalAs(UnmanagedType.LPStr)] string referenceFolder);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
+        public static extern ResultCode ClassifyScreen(
             IntPtr sourceHandle,
             ref NativeGuid frameId,
-            out IntPtr outData,
-            out int outWidth,
-            out int outHeight,
-            out int outChannels);
+            out ScreenId outScreenId,
+            out float outConfidence);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
+        public static extern void ClearScreenClassifierTraining();
     }
 
     public class ScreenshotFrameSource : FrameSourceBase
     {
-        private IntPtr nativeHandle;
+        internal IntPtr nativeHandle;
         private bool disposed = false;
 
         public ScreenshotFrameSource(string folderPath)
@@ -149,7 +173,16 @@ namespace BrainStorm.Observations
 
             if (result != ResultCode.Success)
             {
-                throw new InvalidOperationException($"Failed to create screenshot frame source: {result}");
+                var message = result switch
+                {
+                    ResultCode.InvalidFolderPath => $"Folder path does not exist or is not a directory: {folderPath}",
+                    ResultCode.FramesFileNotFound => $"frames.txt file not found in folder: {folderPath}",
+                    ResultCode.FrameFileNotFound => "One or more JPG files listed in frames.txt are missing",
+                    ResultCode.InvalidGuidFormat => "frames.txt contains invalid GUID format",
+                    ResultCode.InvalidParameter => "Invalid parameter provided",
+                    _ => $"Failed to create screenshot frame source: {result}"
+                };
+                throw new InvalidOperationException(message);
             }
         }
 
@@ -160,9 +193,9 @@ namespace BrainStorm.Observations
 
             var result = NativeMethods.GetNextFrame(nativeHandle, out var nativeGuid);
             
-            if (result == ResultCode.NoMoreFrames)
+            if (result == ResultCode.SourceClosed)
             {
-                throw new InvalidOperationException("No more frames available");
+                throw new InvalidOperationException("Frame source is no longer available");
             }
 
             if (result != ResultCode.Success)
@@ -180,31 +213,6 @@ namespace BrainStorm.Observations
                 var nativeGuid = NativeGuid.FromGuid(frameId);
                 NativeMethods.DisposeFrame(nativeHandle, ref nativeGuid);
             }
-        }
-
-        public byte[] GetFrameData(Guid frameId, out int width, out int height, out int channels)
-        {
-            if (disposed)
-                throw new ObjectDisposedException(nameof(ScreenshotFrameSource));
-
-            var nativeGuid = NativeGuid.FromGuid(frameId);
-            var result = NativeMethods.GetFrameData(
-                nativeHandle,
-                ref nativeGuid,
-                out var dataPtr,
-                out width,
-                out height,
-                out channels);
-
-            if (result != ResultCode.Success)
-            {
-                throw new InvalidOperationException($"Failed to get frame data: {result}");
-            }
-
-            var dataSize = width * height * channels;
-            var data = new byte[dataSize];
-            Marshal.Copy(dataPtr, data, 0, dataSize);
-            return data;
         }
 
         protected virtual void Dispose(bool disposing)
@@ -229,6 +237,66 @@ namespace BrainStorm.Observations
         ~ScreenshotFrameSource()
         {
             Dispose(false);
+        }
+    }
+
+    public class ScreenClassifier : IScreenClassifier
+    {
+        private readonly IntPtr frameSourceHandle;
+
+        public ScreenClassifier(ScreenshotFrameSource frameSource)
+        {
+            if (frameSource == null)
+                throw new ArgumentNullException(nameof(frameSource));
+
+            this.frameSourceHandle = frameSource.nativeHandle;
+        }
+
+        public static void Train(string referenceFolder)
+        {
+            var result = NativeMethods.TrainScreenClassifier(referenceFolder);
+
+            if (result != ResultCode.Success)
+            {
+                var message = result switch
+                {
+                    ResultCode.InvalidFolderPath => $"Reference folder does not exist or is not a directory: {referenceFolder}",
+                    ResultCode.FrameFileNotFound => "No valid reference images found (splash.jpg, login.jpg)",
+                    ResultCode.InvalidParameter => "Invalid parameter provided",
+                    _ => $"Failed to train screen classifier: {result}"
+                };
+                throw new InvalidOperationException(message);
+            }
+        }
+
+        public static void ClearTraining()
+        {
+            NativeMethods.ClearScreenClassifierTraining();
+        }
+
+        public async ValueTask<ScreenClassifierResult> ClassifyAsync(IFrame frame, CancellationToken cancellationToken = default)
+        {
+            if (frame == null)
+                throw new ArgumentNullException(nameof(frame));
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            return await Task.Run(() =>
+            {
+                var nativeGuid = NativeGuid.FromGuid(frame.Id);
+                var result = NativeMethods.ClassifyScreen(
+                    frameSourceHandle,
+                    ref nativeGuid,
+                    out var screenId,
+                    out var confidence);
+
+                if (result != ResultCode.Success)
+                {
+                    throw new InvalidOperationException($"Failed to classify screen: {result}");
+                }
+
+                return new ScreenClassifierResult(screenId, confidence);
+            }, cancellationToken);
         }
     }
 }
